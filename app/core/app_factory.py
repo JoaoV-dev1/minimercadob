@@ -1,3 +1,4 @@
+import os
 from flask import Flask
 
 from app.core.config import settings
@@ -32,5 +33,13 @@ def create_app() -> Flask:
     @app.template_filter("brl")
     def brl(value: float):
         return f"R$ {value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+    @app.get("/api/info")
+    def api_info():
+        return {
+            "app": "DevOps Market",
+            "version": "1.0.0",
+            "commit": os.getenv("COMMIT_SHA", "local"),
+        }
 
     return app
