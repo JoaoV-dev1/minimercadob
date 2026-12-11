@@ -1,9 +1,7 @@
 name: CI
+
 on:
   push:
-
-permissions:
-  contents: read
 
 jobs:
   lint:
@@ -35,8 +33,33 @@ jobs:
       - name: Testes com Pytest
         run: python -m pytest -v
 
-  build:
+  sonar:
     needs: test
+    runs-on: ubuntu-latest
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    steps:
+      - name: Baixar codigo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar dependencias
+        run: python -m pip install -r requirements-dev.txt
+      - name: Testes com cobertura
+        run: python -m pytest --cov=. --cov-report=xml
+      - name: Analise SonarQube Cloud e Quality Gate
+        if: env.SONAR_TOKEN != ''
+        uses: SonarSource/sonarqube-scan-action@v5
+      - name: Aviso quando nao ha token
+        if: env.SONAR_TOKEN == ''
+        run: echo "SONAR_TOKEN nao configurado neste repositorio; analise do Sonar pulada."
+
+  build:
+    needs: sonar
     runs-on: ubuntu-latest
     steps:
       - name: Baixar codigo
@@ -53,48 +76,85 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.referencia.outputs.image }}
     steps:
       - name: Baixar codigo
         uses: actions/checkout@v4
-      - name: Criar Imagem
-        run: docker build -t minimercado-nomealuno:1.0 .      
-      - name: Checar Vulnerabilidades
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: image
-          image-ref: minimercado-nomealuno:1.0
-          severity: "HIGH,CRITICAL"
-          exit-code: '0'
 
-      - name: Login no dockerhub
+      - name: Definir referencia da imagem
+        id: referencia
+        run: |
+          NAMESPACE="${{ vars.DOCKERHUB_USERNAME }}"
+          IMAGE="${NAMESPACE:-local}/devops-market:1.0.0-${GITHUB_SHA::7}"
+          LATEST="${NAMESPACE:-local}/devops-market:latest"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          echo "LATEST=$LATEST" >> "$GITHUB_ENV"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Build da imagem Docker
+        run: docker build -f Dockerfile --build-arg COMMIT_SHA="${GITHUB_SHA::7}" -t "$IMAGE" -t "$LATEST" .
+
+      - name: Analise de vulnerabilidades (Trivy)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.IMAGE }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          format: table
+
+      - name: Autenticar no Docker Hub
+        if: github.event_name == 'push' && vars.DOCKERHUB_USERNAME != ''
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKER_USER_M }}
-          password: ${{ secrets.DOCKER_TOKEN_MARCOS }}
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Identificar imagem 1.0
-        run: docker tag minimercado-nomealuno:1.0 ${{ secrets.DOCKER_USER_M }}/minimercado-nomealuno:1.0
-
-      - name: Identificar imagem latest
-        run: docker tag minimercado-nomealuno:1.0 ${{ secrets.DOCKER_USER_M }}/minimercado-nomealuno:latest
-
-      - name: Identificar imagem pelo commit
-        run: docker tag minimercado-nomealuno:1.0 ${{ secrets.DOCKER_USER_M }}/minimercado-nomealuno:${GITHUB_SHA::7}
-
-      - name: Publicar imagem latest
-        run: docker push ${{ secrets.DOCKER_USER_M }}/minimercado-nomealuno:latest
-
-      - name: Publicar imagem 1.0
-        run: docker push ${{ secrets.DOCKER_USER_M }}/minimercado-nomealuno:1.0
-
-      - name: Publicar imagem pelo commit
-        run: docker push ${{ secrets.DOCKER_USER_M }}/minimercado-nomealuno:${GITHUB_SHA::7}
+      - name: Publicar no Docker Hub
+        if: github.event_name == 'push' && vars.DOCKERHUB_USERNAME != ''
+        run: |
+          docker push "$IMAGE"
+          docker push "$LATEST"
+          echo "Imagem publicada: $IMAGE e $LATEST"
 
   deploy:
     needs: release
+    if: github.event_name == 'push' && vars.RENDER_APP_URL != ''
     runs-on: ubuntu-latest
     steps:
-      - name: Solicitar deploy no Render
+      - name: Acionar Deploy Hook do Render
         env:
-          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
-        run: curl --fail --silent --show-error --request POST "$RENDER_DEPLOY_HOOK"
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          IMAGE: ${{ needs.release.outputs.image }}
+        run: |
+          curl --fail --silent --show-error --request POST "$HOOK"
+          echo ""
+          echo "Deploy solicitado no Render (latest -> $IMAGE)"
+
+      - name: Health check do Minimercado
+        env:
+          APP_URL: ${{ vars.RENDER_APP_URL }}
+        run: |
+          ESPERADO="${GITHUB_SHA::7}"
+          for tentativa in $(seq 1 36); do
+            RESPOSTA=$(curl --silent --max-time 30 "$APP_URL/api/health" || true)
+            if echo "$RESPOSTA" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' && echo "$RESPOSTA" | grep -q "$ESPERADO"; then
+              echo "Aplicacao no ar com o commit $ESPERADO: $RESPOSTA"
+              exit 0
+            fi
+            echo "Tentativa $tentativa: aguardando commit $ESPERADO (resposta: ${RESPOSTA:-sem resposta})"
+            sleep 10
+          done
+          echo "Falha no health check: o commit $ESPERADO nao entrou no ar"
+          exit 1
+
+      - name: Smoke test das paginas e /api/info
+        env:
+          APP_URL: ${{ vars.RENDER_APP_URL }}
+        run: |
+          for caminho in / /api/health /api/info /api/products; do
+            CODIGO=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 30 "$APP_URL$caminho")
+            echo "$caminho -> HTTP $CODIGO"
+            test "$CODIGO" = "200"
+          done
